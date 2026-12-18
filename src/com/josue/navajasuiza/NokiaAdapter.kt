@@ -1,32 +1,40 @@
 package com.josue.navajasuiza
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.net.ConnectException
 import java.net.CookieManager
 import java.net.CookiePolicy
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
-import java.net.ConnectException
-import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.util.Base64
 
 /**
  * Adaptador de SOLO LECTURA para Nokia G-1425G-A (Infinitum/Telmex).
- * Entra al panel web interno con cookies y lee páginas de estado.
- * No envía ninguna petición que modifique configuración.
+ *
+ * El login del panel es <form action="javascript:submit();"> con campos
+ * name/pswd: el destino real y la posible transformación de la clave los
+ * fija la función submit() en los scripts de la página. Este adaptador
+ * descarga esos scripts, los analiza y prueba estrategias en orden.
+ * Ya autenticado lee las rutas CGI reales del firmware. No envía ninguna
+ * petición que modifique configuración. La contraseña nunca se registra
+ * en el diagnóstico.
  */
 class NokiaG1425GAdapter : ModemAdapter {
 
     private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ALL)
     private val diagnostico = mutableListOf<String>()
 
-    private fun pedir(url: String, post: Map<String, String>? = null): Pair<Int, String> {
+    private fun pedir(url: String, post: Map<String, String>? = null,
+                      registrar: Boolean = true): Pair<Int, String> {
         val con = URL(url).openConnection() as HttpURLConnection
         con.connectTimeout = 8000
         con.readTimeout = 20000
         con.instanceFollowRedirects = true
-        con.setRequestProperty("User-Agent", "NavajaSuiza/0.1 (solo lectura)")
+        con.setRequestProperty("User-Agent", "NavajaSuiza/0.1.1 (solo lectura)")
+        con.setRequestProperty("Referer", url.substringBeforeLast("/") + "/")
         val cookieHeader = cookies.cookieStore.cookies.joinToString("; ") { "${it.name}=${it.value}" }
         if (cookieHeader.isNotEmpty()) con.setRequestProperty("Cookie", cookieHeader)
         if (post != null) {
@@ -43,59 +51,142 @@ class NokiaG1425GAdapter : ModemAdapter {
             runCatching { cookies.cookieStore.add(URL(url).toURI(), java.net.HttpCookie.parse(sc).first()) }
         }
         val flujo = if (codigo in 200..399) con.inputStream else con.errorStream
-        val texto = flujo?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: ""
-        diagnostico.add("${if (post == null) "GET" else "POST"} $url → $codigo (${texto.length} bytes)")
+        val bytes = flujo?.readBytes() ?: ByteArray(0)
+        var texto = String(bytes, Charsets.UTF_8)
+        if (texto.contains('�')) texto = String(bytes, Charsets.ISO_8859_1)
+        if (registrar) diagnostico.add(
+            "${if (post == null) "GET" else "POST"} $url → $codigo (${bytes.size} bytes)")
         return codigo to texto
+    }
+
+    private fun transformar(clave: String, como: String): String = when (como) {
+        "md5", "sha1", "sha256" -> {
+            val algo = when (como) { "md5" -> "MD5"; "sha1" -> "SHA-1"; else -> "SHA-256" }
+            MessageDigest.getInstance(algo).digest(clave.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        }
+        "base64" -> Base64.getEncoder().encodeToString(clave.toByteArray(Charsets.UTF_8))
+        else -> clave
+    }
+
+    private fun absoluta(base: String, ruta: String): String = when {
+        ruta.startsWith("http://") || ruta.startsWith("https://") -> ruta
+        ruta.startsWith("/") -> base + ruta
+        else -> "$base/$ruta"
+    }
+
+    /** Intenta autenticar. Devuelve true si la sesión quedó activa. */
+    private fun autenticar(base: String, usuario: String, contrasena: String,
+                           paginaLogin: String): Boolean {
+        val form = Parser.formularioLogin(paginaLogin)
+        val campoUsuario = form?.campoUsuario ?: "name"
+        val campoClave = form?.campoContrasena ?: "pswd"
+        val ocultos = form?.ocultos ?: emptyMap()
+        diagnostico.add("Formulario: campos $campoUsuario/$campoClave, " +
+            "ocultos=${ocultos.keys}, action=${form?.accion ?: "(sin form)"}")
+
+        // Descargar scripts de la página de login y analizar submit()
+        val rutasScripts = Parser.scriptsEn(paginaLogin)
+        diagnostico.add("Scripts del login: " +
+            if (rutasScripts.isEmpty()) "(ninguno externo)" else rutasScripts.joinToString(", "))
+        val textos = Parser.scriptsEnLinea(paginaLogin).toMutableList()
+        for (ruta in rutasScripts.take(8)) {
+            runCatching {
+                val (codigo, js) = pedir(absoluta(base, ruta))
+                if (codigo in 200..299 && js.isNotBlank()) textos.add(js)
+            }
+        }
+        val plan = Parser.analizarSubmit(textos)
+        diagnostico.add("submit(): destino=${plan.destino ?: "(no descubierto)"}, " +
+            "transformación=${plan.transformacion}")
+        diagnostico.add("Fragmento submit(): ${plan.fragmento}")
+
+        // Estrategias en orden, sin repetir y con tope para no bloquear la cuenta
+        val estrategias = linkedSetOf<Pair<String, String>>()
+        if (plan.destino != null) estrategias.add(plan.destino to plan.transformacion)
+        if (form != null && form.accion.isNotBlank() &&
+            !form.accion.startsWith("javascript:", ignoreCase = true))
+            estrategias.add(form.accion to plan.transformacion)
+        estrategias.add("/" to "plano")
+        if (plan.transformacion != "md5") estrategias.add((plan.destino ?: "/") to "md5")
+        estrategias.add("/login.cgi" to "plano")
+
+        for ((destino, como) in estrategias.take(4)) {
+            val datos = ocultos.toMutableMap()
+            datos[campoUsuario] = usuario
+            datos[campoClave] = transformar(contrasena, como)
+            diagnostico.add("Intento de login: POST $destino (clave $como)")
+            val (codigo, respuesta) = runCatching { pedir(absoluta(base, destino), datos) }
+                .getOrElse { -1 to "" }
+            if (codigo in 200..399 && Parser.pareceAutenticado(respuesta)) return true
+            if (codigo in 200..399 && !Parser.pareceLogin(respuesta)) {
+                // Respuesta ambigua: comprobar con una ruta CGI conocida
+                val (c2, sonda) = runCatching { pedir("$base/device_status.cgi") }
+                    .getOrElse { -1 to "" }
+                if (c2 in 200..299 && !Parser.pareceLogin(sonda)) return true
+            }
+        }
+        val nombresCookies = cookies.cookieStore.cookies.map { it.name }.distinct()
+        diagnostico.add("Cookies tras intentos: " +
+            if (nombresCookies.isEmpty()) "(ninguna)" else nombresCookies.joinToString(", "))
+        return false
     }
 
     override fun leer(host: String, usuario: String, contrasena: String): Resultado {
         val base = "http://$host"
         try {
             val (_, inicio) = pedir("$base/")
-            val form = Parser.formularioLogin(inicio)
-            if (form != null) {
-                val accion = when {
-                    form.accion.isEmpty() -> "$base/"
-                    form.accion.startsWith("http") -> form.accion
-                    form.accion.startsWith("/") -> base + form.accion
-                    else -> "$base/${form.accion}"
+            var autenticado = Parser.pareceAutenticado(inicio)
+            if (!autenticado) {
+                autenticado = autenticar(base, usuario, contrasena, inicio)
+                if (!autenticado) {
+                    return Resultado.Error(
+                        "El módem rechazó el acceso. Revisa usuario y contraseña del panel " +
+                            "(no es la clave WiFi). Si son correctos, usa «Copiar diagnóstico» " +
+                            "y mándaselo a Titi.",
+                        diagnostico.toList())
                 }
-                val datos = form.ocultos.toMutableMap()
-                datos[form.campoUsuario] = usuario
-                datos[form.campoContrasena] = contrasena
-                val (_, respuesta) = pedir(accion, datos)
-                if (Parser.pareceLogin(respuesta) && Parser.formularioLogin(respuesta) != null) {
-                    // Puede ser que el panel pida además campos con otros nombres: segundo intento común.
-                    val datos2 = mapOf("username" to usuario, "password" to contrasena)
-                    val (_, respuesta2) = pedir(accion, datos2)
-                    if (Parser.pareceLogin(respuesta2)) {
-                        return Resultado.Error(
-                            "El módem rechazó el acceso. Revisa usuario y contraseña del panel (no es la clave WiFi).",
-                            diagnostico.toList()
-                        )
+            }
+
+            // Rutas CGI reales del firmware (verificadas en el panel de Josué)
+            val rutasSalud = listOf(
+                "/device_status.cgi", "/overview.cgi", "/wan_status.cgi?gpon",
+                "/show_wan_status.cgi?ipv4", "/show_lan_status.cgi", "/statistics.cgi")
+            val rutaDispositivos = "/lan_status.cgi?wlan"
+
+            fun descargar(rutas: List<String>): MutableMap<String, String> {
+                val paginas = mutableMapOf<String, String>()
+                for (ruta in rutas) {
+                    runCatching {
+                        val (codigo, html) = pedir(base + ruta)
+                        if (codigo in 200..299 && html.length > 100) paginas[ruta] = html
                     }
                 }
+                return paginas
             }
-            val rutas = listOf(
-                "/", "/status.html", "/estado.html", "/deviceinfo.html", "/info.html",
-                "/lan_status.html", "/connected_devices.html", "/devices.html",
-                "/home_network.html", "/wlan_status.html", "/optical.html", "/gpon.html"
-            )
-            val paginas = mutableListOf(inicio)
-            for (ruta in rutas.drop(1)) {
-                runCatching {
-                    val (codigo, html) = pedir(base + ruta)
-                    if (codigo in 200..299 && html.length > 200 && !Parser.pareceLogin(html)) paginas.add(html)
+
+            var paginas = descargar(rutasSalud + rutaDispositivos)
+            // Sesión expirada a mitad de camino: reautenticar una vez
+            if (paginas.values.any { Parser.pareceLogin(it) } ||
+                paginas.values.none { !Parser.pareceLogin(it) }) {
+                diagnostico.add("Sesión expirada o sin datos: reautenticando…")
+                val (_, login2) = pedir("$base/")
+                if (autenticar(base, usuario, contrasena, login2)) {
+                    paginas = descargar(rutasSalud + rutaDispositivos)
                 }
             }
-            val salud = Parser.salud(paginas)
-            val dispositivos = Parser.dispositivos(paginas)
-            if (salud.rxDbm == null && dispositivos.isEmpty()) {
+
+            val htmlsSalud = rutasSalud.mapNotNull { paginas[it] }
+                .filter { !Parser.pareceLogin(it) }
+            val htmlDispositivos = listOfNotNull(paginas[rutaDispositivos], paginas["/show_lan_status.cgi"])
+                .filter { !Parser.pareceLogin(it) }
+            val salud = Parser.salud(htmlsSalud)
+            val dispositivos = Parser.dispositivos(htmlDispositivos)
+            if (salud.rxDbm == null && dispositivos.isEmpty() && salud.uptime == null) {
                 return Resultado.Error(
-                    "Entré al módem pero no reconocí los datos en sus páginas. " +
+                    "Entré al módem pero no reconocí los datos en sus páginas CGI. " +
                         "Usa «Copiar diagnóstico» y mándaselo a Titi para ajustar el adaptador.",
-                    diagnostico.toList()
-                )
+                    diagnostico.toList())
             }
             return Resultado.Ok(Lectura(salud, dispositivos, diagnostico.toList()))
         } catch (e: UnknownHostException) {

@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
@@ -11,6 +14,10 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -21,6 +28,8 @@ class MainActivity : Activity() {
     private lateinit var store: SecureStore
     private lateinit var raiz: LinearLayout
     private var diagnosticoActual: List<String> = emptyList()
+    private var contenedorActualizacion: LinearLayout? = null
+    private var releasePendiente: Actualizacion.Release? = null
 
     private val fondo = Color.parseColor("#0F172A")
     private val tarjeta = Color.parseColor("#1E293B")
@@ -89,7 +98,13 @@ class MainActivity : Activity() {
     private fun pantallaPrincipal() {
         raiz.removeAllViews()
         raiz.addView(titulo("🔧 Navaja Suiza"))
-        raiz.addView(texto("Perfil Casa · Nokia G-1425G-A · solo lectura", suave, 14f))
+        raiz.addView(texto("Perfil Casa · Nokia G-1425G-A · solo lectura · v${Actualizacion.VERSION_ACTUAL}", suave, 14f))
+
+        val act = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        contenedorActualizacion = act
+        raiz.addView(act)
+        raiz.addView(boton("Buscar actualización") { buscarActualizacion(manual = true) })
+        buscarActualizacion(manual = false)
 
         val host = campo("Dirección del módem", store.leer("host") ?: "192.168.1.254")
         val usuario = campo("Usuario del panel", store.leer("usuario") ?: "")
@@ -147,6 +162,116 @@ class MainActivity : Activity() {
         raiz.addView(texto("Fase 1 · solo lectura: esta app no cambia nada en tu módem.", suave, 13f).apply {
             gravity = Gravity.CENTER
         })
+    }
+
+    // ---- Actualizador (issue #7): consulta Releases del repo público ----
+
+    private fun buscarActualizacion(manual: Boolean) {
+        val cont = contenedorActualizacion ?: return
+        if (manual) {
+            cont.removeAllViews()
+            cont.addView(texto("Buscando actualización…", suave, 14f))
+        }
+        thread {
+            val resultado = runCatching {
+                val con = URL(Actualizacion.URL_ULTIMO_RELEASE).openConnection() as HttpURLConnection
+                con.connectTimeout = 8000; con.readTimeout = 15000
+                con.setRequestProperty("Accept", "application/vnd.github+json")
+                con.setRequestProperty("User-Agent", "NavajaSuiza/${Actualizacion.VERSION_ACTUAL}")
+                val codigo = con.responseCode
+                val cuerpo = (if (codigo in 200..299) con.inputStream else con.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+                codigo to cuerpo
+            }
+            runOnUiThread {
+                val cont2 = contenedorActualizacion ?: return@runOnUiThread
+                cont2.removeAllViews()
+                val (codigo, cuerpo) = resultado.getOrElse { -1 to "" }
+                val release = if (codigo in 200..299) Actualizacion.parsearRelease(cuerpo) else null
+                when {
+                    release == null -> if (manual) cont2.addView(texto(
+                        "No se pudo revisar si hay actualización (sin Internet o GitHub no respondió).",
+                        suave, 14f))
+                    Actualizacion.esNueva(release.tag) && release.urlApk != null -> {
+                        releasePendiente = release
+                        val notas = release.notas.trim().take(600)
+                        cont2.addView(tarjeta(listOf(
+                            texto("⬆️ Actualización disponible: ${release.tag}", Color.parseColor("#FBBF24")),
+                            texto("Tienes la v${Actualizacion.VERSION_ACTUAL}.", suave, 14f),
+                            texto(notas.ifEmpty { "Sin notas de la versión." }, suave, 14f),
+                            boton("Actualizar ahora") { descargarEInstalar(release) }
+                        )))
+                    }
+                    manual -> cont2.addView(texto(
+                        "✅ Ya tienes la última versión (v${Actualizacion.VERSION_ACTUAL}).", suave, 14f))
+                }
+            }
+        }
+    }
+
+    private fun descargarEInstalar(release: Actualizacion.Release) {
+        val cont = contenedorActualizacion ?: return
+        val urlApk = release.urlApk ?: return
+        if (!packageManager.canRequestPackageInstalls()) {
+            cont.removeAllViews()
+            cont.addView(tarjeta(listOf(
+                texto("Permiso para instalar", acento),
+                texto("Android necesita que permitas a Navaja Suiza instalar aplicaciones. " +
+                    "Actívalo en la siguiente pantalla y vuelve a tocar «Actualizar ahora».", suave, 14f),
+                boton("Abrir permiso de instalación") {
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")))
+                },
+                boton("Actualizar ahora") { descargarEInstalar(release) }
+            )))
+            return
+        }
+        cont.removeAllViews()
+        val progreso = texto("Descargando actualización ${release.tag}…", suave, 14f)
+        cont.addView(progreso)
+        thread {
+            val destino = File(filesDir, ApkProvider.NOMBRE_ARCHIVO)
+            val ok = runCatching {
+                val con = URL(urlApk).openConnection() as HttpURLConnection
+                con.connectTimeout = 10000; con.readTimeout = 60000
+                con.instanceFollowRedirects = true
+                con.setRequestProperty("User-Agent", "NavajaSuiza/${Actualizacion.VERSION_ACTUAL}")
+                check(con.responseCode in 200..299) { "HTTP ${con.responseCode}" }
+                con.inputStream.use { entrada ->
+                    destino.outputStream().use { salida -> entrada.copyTo(salida) }
+                }
+                // Verificación de integridad: tamaño y, si viene, digest SHA-256
+                if (release.tamanoApk != null && destino.length() != release.tamanoApk)
+                    error("tamaño no coincide (${destino.length()} de ${release.tamanoApk})")
+                val digest = release.digestApk
+                if (digest != null && digest.startsWith("sha256:", ignoreCase = true)) {
+                    val hash = MessageDigest.getInstance("SHA-256")
+                        .digest(destino.readBytes()).joinToString("") { "%02x".format(it) }
+                    if (!hash.equals(digest.substringAfter(":"), ignoreCase = true))
+                        error("el hash del APK no coincide")
+                }
+                true
+            }
+            runOnUiThread {
+                if (ok.isSuccess) {
+                    progreso.text = "Descarga verificada. Abriendo el instalador…"
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(ApkProvider.uri(), "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    grantUriPermission("com.android.packageinstaller", ApkProvider.uri(),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    runCatching { startActivity(intent) }.onFailure {
+                        progreso.text = "⚠️ No se pudo abrir el instalador: ${it.message}"
+                    }
+                } else {
+                    progreso.text = "⚠️ No se pudo descargar la actualización: " +
+                        (ok.exceptionOrNull()?.message ?: "error desconocido") +
+                        ". Inténtalo de nuevo con buena conexión."
+                }
+            }
+        }
     }
 
     private fun copiarDiagnostico() {

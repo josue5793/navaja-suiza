@@ -12,14 +12,15 @@ KOTLINC="${KOTLINC:-$HOME/workspace/.tools/kotlinc/bin/kotlinc}"
 STDLIB="$HOME/workspace/.tools/kotlinc/lib/kotlin-stdlib.jar"
 BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-VERSION_CODE="${VERSION_CODE:-1}"
-VERSION_NAME="${VERSION_NAME:-0.1.0-fase1}"
+VERSION_CODE="${VERSION_CODE:-2}"
+VERSION_NAME="${VERSION_NAME:-0.1.1-fase1}"
 
 rm -rf build
 mkdir -p build/compiled build/classes build/dex
 
 echo "==> Pruebas del parseo"
-"$KOTLINC" src/com/josue/navajasuiza/Models.kt src/com/josue/navajasuiza/Parser.kt test/ParserTest.kt \
+"$KOTLINC" src/com/josue/navajasuiza/Models.kt src/com/josue/navajasuiza/Parser.kt \
+  src/com/josue/navajasuiza/Actualizacion.kt test/ParserTest.kt \
   -include-runtime -d build/parser-test.jar
 java -jar build/parser-test.jar
 

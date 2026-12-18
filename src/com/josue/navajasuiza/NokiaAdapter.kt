@@ -33,7 +33,7 @@ class NokiaG1425GAdapter : ModemAdapter {
         con.connectTimeout = 8000
         con.readTimeout = 20000
         con.instanceFollowRedirects = true
-        con.setRequestProperty("User-Agent", "NavajaSuiza/0.1.1 (solo lectura)")
+        con.setRequestProperty("User-Agent", "NavajaSuiza/0.1.2 (solo lectura)")
         con.setRequestProperty("Referer", url.substringBeforeLast("/") + "/")
         val cookieHeader = cookies.cookieStore.cookies.joinToString("; ") { "${it.name}=${it.value}" }
         if (cookieHeader.isNotEmpty()) con.setRequestProperty("Cookie", cookieHeader)
@@ -90,10 +90,14 @@ class NokiaG1425GAdapter : ModemAdapter {
         diagnostico.add("Scripts del login: " +
             if (rutasScripts.isEmpty()) "(ninguno externo)" else rutasScripts.joinToString(", "))
         val textos = Parser.scriptsEnLinea(paginaLogin).toMutableList()
+        val scriptsDescargados = linkedMapOf<String, String>()
         for (ruta in rutasScripts.take(8)) {
             runCatching {
                 val (codigo, js) = pedir(absoluta(base, ruta))
-                if (codigo in 200..299 && js.isNotBlank()) textos.add(js)
+                if (codigo in 200..299 && js.isNotBlank()) {
+                    textos.add(js)
+                    scriptsDescargados[ruta] = js
+                }
             }
         }
         val plan = Parser.analizarSubmit(textos)
@@ -111,7 +115,12 @@ class NokiaG1425GAdapter : ModemAdapter {
         if (plan.transformacion != "md5") estrategias.add((plan.destino ?: "/") to "md5")
         estrategias.add("/login.cgi" to "plano")
 
-        for ((destino, como) in estrategias.take(4)) {
+        if (plan.transformacion == "cifrado") {
+            diagnostico.add("Login cifrado detectado (crypto_page/JSEncrypt/SJCL): " +
+                "no se intentan claves en plano ni MD5; esta versión captura el " +
+                "algoritmo exacto en el diagnóstico ampliado.")
+        }
+        for ((destino, como) in if (plan.transformacion == "cifrado") emptyList() else estrategias.take(4)) {
             val datos = ocultos.toMutableMap()
             datos[campoUsuario] = usuario
             datos[campoClave] = transformar(contrasena, como)
@@ -129,6 +138,27 @@ class NokiaG1425GAdapter : ModemAdapter {
         val nombresCookies = cookies.cookieStore.cookies.map { it.name }.distinct()
         diagnostico.add("Cookies tras intentos: " +
             if (nombresCookies.isEmpty()) "(ninguna)" else nombresCookies.joinToString(", "))
+
+        // Diagnóstico ampliado solo cuando el login falla: código del panel
+        // para descifrar el protocolo exacto. Sin contraseñas ni tokens:
+        // sanitizarCompleto redacta password/token/nonce; pubkey es pública.
+        diagnostico.add("--- Diagnóstico ampliado: código del panel, sin contraseñas ni tokens ---")
+        val cryptoPage = scriptsDescargados.entries
+            .firstOrNull { it.key.lowercase().contains("crypto_page") }
+        if (cryptoPage != null) {
+            diagnostico.add("crypto_page.js completo (${cryptoPage.key}):\n" +
+                Parser.sanitizarCompleto(cryptoPage.value))
+        } else {
+            diagnostico.add("crypto_page.js: (no se descargó; scripts vistos: " +
+                scriptsDescargados.keys.joinToString(", ") + ")")
+        }
+        val pubkey = Parser.extraerPubkey(listOf(paginaLogin) + textos)
+        diagnostico.add("pubkey (clave pública): " +
+            (pubkey ?: "(no encontrada en la página ni en sus scripts)"))
+        if (plan.submitCompleto.isNotBlank()) {
+            diagnostico.add("submit() completo (sanitizado):\n" + plan.submitCompleto)
+        }
+        diagnostico.add("--- Fin del diagnóstico ampliado ---")
         return false
     }
 

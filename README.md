@@ -27,3 +27,12 @@ Requisitos: JDK 17, Kotlin compiler y Android SDK 34 en `~/workspace/.tools`.
 
 Las credenciales del módem se guardan cifradas con el almacén seguro de
 Android y nunca salen del teléfono. Bloqueo opcional con PIN.
+
+La 0.1.2 es de diagnóstico: el panel cifra el login con
+`crypto_page.encrypt_post_data(pubkey, postdata)` (RSA/JSEncrypt + SJCL,
+con csrf_token, nonce, enckey y enciv), así que los intentos en plano/MD5
+no pueden funcionar. Cuando el login falla, «Copiar diagnóstico para Titi»
+incluye el `crypto_page.js` completo, la definición de `pubkey` (clave
+pública) y `submit()` completo sanitizado, sin contraseñas ni tokens, para
+implementar el protocolo exacto en la siguiente versión. Si se detecta
+login cifrado, la app ya no intenta claves en plano ni MD5.

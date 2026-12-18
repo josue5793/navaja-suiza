@@ -165,7 +165,8 @@ object Parser {
         Regex("(?is)<script(?![^>]+src\\s*=)[^>]*>(.*?)</script>")
             .findAll(html).map { it.groupValues[1] }.filter { it.isNotBlank() }.toList()
 
-    data class PlanLogin(val destino: String?, val transformacion: String, val fragmento: String)
+    data class PlanLogin(val destino: String?, val transformacion: String, val fragmento: String,
+                         val submitCompleto: String = "")
 
     private fun cuerpoFuncion(js: String, nombre: String): String? {
         val patrones = listOf(
@@ -185,12 +186,39 @@ object Parser {
         return null
     }
 
-    fun sanitizarJs(js: String): String {
+    /**
+     * Redacta valores de contraseña, token CSRF y nonce conservando nombres
+     * de variables y estructura. La clave pública (pubkey) no es secreta y
+     * se conserva. El lookbehind evita tocar concatenaciones tipo
+     * '&password=' + password, que no contienen el valor real.
+     */
+    fun sanitizarCompleto(js: String, maximo: Int = 24000): String {
         var s = js.replace(
-            Regex("(?i)(pswd|password|passwd|clave)(\\.value)?\\s*=\\s*[\"'][^\"']*[\"']"),
-            "$1$2 = \"***\"")
+            Regex("(?i)(?<![\\w'\"&])(csrf_token|token|nonce|pswd|password|passwd|clave|enckey|enciv)(\\.value)?(\\s*[:=]\\s*)(\"[\\s\\S]*?\"|\'[\\s\\S]*?\')"),
+            "$1$2$3\"***\"")
+        s = s.trim()
+        return if (s.length > maximo) s.substring(0, maximo) + "\n…(truncado)" else s
+    }
+
+    fun sanitizarJs(js: String): String {
+        var s = sanitizarCompleto(js, Int.MAX_VALUE)
         s = s.replace(Regex("\\s+"), " ").trim()
         return if (s.length > 700) s.substring(0, 700) + "…" else s
+    }
+
+    /**
+     * Extrae la definición de pubkey tal como aparece en la página o sus
+     * scripts (clave pública RSA, no secreta), incluida concatenación de
+     * cadenas o bloque PEM si viene así.
+     */
+    fun extraerPubkey(textos: List<String>): String? {
+        val todo = textos.joinToString("\n")
+        Regex("(?is)-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----")
+            .find(todo)?.let { return it.value.trim() }
+        val asignacion = Regex(
+            "(?is)\\b(?:var\\s+|let\\s+|const\\s+)?pubkey\\s*=\\s*" +
+            "((?:\"[\\s\\S]*?\"|\'[\\s\\S]*?\')(?:\\s*\\+\\s*(?:\"[\\s\\S]*?\"|\'[\\s\\S]*?\'))*|\\[[\\s\\S]*?\\]|\\{[\\s\\S]*?\\})\\s*;?")
+        return asignacion.find(todo)?.value?.trim()?.let { sanitizarCompleto(it) }
     }
 
     /**
@@ -216,6 +244,8 @@ object Parser {
 
         val bajo = zona.lowercase()
         val transformacion = when {
+            listOf("encrypt_post_data", "jsencrypt", "sjcl.encrypt", "crypto_page")
+                .any { bajo.contains(it) } -> "cifrado"
             listOf("md5(", "hex_md5", "calc_md5", "md5hash").any { bajo.contains(it) } -> "md5"
             listOf("sha1(", "hex_sha1", "calc_sha1").any { bajo.contains(it) } -> "sha1"
             listOf("sha256(", "hex_sha256", "calc_sha256").any { bajo.contains(it) } -> "sha256"
@@ -227,6 +257,7 @@ object Parser {
             todo.isNotBlank() -> "(no se encontró submit(); scripts revisados: ${scripts.size})"
             else -> "(sin scripts en la página de login)"
         }
-        return PlanLogin(destino, transformacion, fragmento)
+        val completo = if (cuerpo != null) sanitizarCompleto(cuerpo) else ""
+        return PlanLogin(destino, transformacion, fragmento, completo)
     }
 }

@@ -130,5 +130,37 @@ fun main() {
     afirmar(rel.notas.contains("Segunda línea"), "notas del release")
     afirmar(Actualizacion.parsearRelease("{}") == null, "json sin tag")
 
+
+    // --- Login cifrado Nokia: crypto_page + pubkey + submit() completo ---
+    val jsCifrado = """
+        var pubkey = "-----BEGIN PUBLIC KEY-----MIIBIjANBg==-----END PUBLIC KEY-----";
+        function submit() {
+            var username = $(":input[id=username]").val();
+            var password = $(":input[id=password]").val();
+            var nonce = "NONCESECRETO123";
+            var token = "TOKENSECRETO456";
+            var postdata = '&username=' + username + '&password=' + password +
+                '&csrf_token=' + token + '&nonce=' + nonce;
+            var encryptdata = crypto_page.encrypt_post_data(pubkey, postdata);
+            $.ajax({ url: '/login.cgi', type: 'POST', data: encryptdata });
+        }
+    """.trimIndent()
+    val planCifrado = Parser.analizarSubmit(listOf(jsCifrado))
+    afirmar(planCifrado.destino == "/login.cgi", "destino login cifrado")
+    afirmar(planCifrado.transformacion == "cifrado", "transformación cifrado detectada")
+    afirmar(planCifrado.submitCompleto.contains("encrypt_post_data"), "submit completo incluido")
+    afirmar(!planCifrado.submitCompleto.contains("NONCESECRETO123"), "nonce redactado")
+    afirmar(!planCifrado.submitCompleto.contains("TOKENSECRETO456"), "token redactado")
+    afirmar(planCifrado.submitCompleto.contains("'&password=' + password"),
+        "concatenación password intacta")
+    val pk = Parser.extraerPubkey(listOf(jsCifrado))
+    afirmar(pk != null && pk.contains("BEGIN PUBLIC KEY"), "pubkey extraída")
+    val pk2 = Parser.extraerPubkey(listOf("var pubkey = 'ABC' + 'DEF';"))
+    afirmar(pk2 != null && pk2.contains("ABC") && pk2.contains("DEF"), "pubkey concatenada")
+    afirmar(Parser.extraerPubkey(listOf("var x = 1;")) == null, "sin pubkey")
+    val cryptoSan = Parser.sanitizarCompleto(
+        "var crypto_page = {}; crypto_page.encrypt_post_data = function(k, d) { return d; };")
+    afirmar(cryptoSan.contains("encrypt_post_data"), "crypto_page sanitizado conserva código")
+
     println("TODAS LAS PRUEBAS PASARON")
 }

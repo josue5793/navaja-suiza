@@ -132,6 +132,10 @@ class MainActivity : Activity() {
                             diagnosticoActual = r.diagnostico
                             estado.text = "⚠️ " + r.mensaje
                             resultados.addView(boton("Copiar diagnóstico para Titi") { copiarDiagnostico() })
+                            resultados.addView(texto(
+                                "El diagnóstico incluye código del panel (crypto_page.js, " +
+                                "clave pública y submit()) sin contraseñas ni tokens.",
+                                suave, 13f))
                             resultados.addView(boton("Ver modo demostración") {
                                 estado.text = ""; mostrar(resultados, Demo.lectura(), demo = true)
                             })
